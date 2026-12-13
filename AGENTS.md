@@ -26,18 +26,18 @@ release tooling; it must never contain secret values.
 ## Verification gates (run before every publish)
 
 ```sh
-node --check lib/index.js lib/client.js
-node --import ./.tmp/register-stub.mjs selfcheck.mjs   # 30 host tools registered
+node --check lib/index.js && node --check lib/client.js
+node selfcheck.mjs   # 30 host tools registered, no device access
+node --test "tests/*.mjs"
 ```
 
-`@deepseek-ai/dsh-tools` lives inside the host's `app.asar`, which a bare Node process cannot
-read, so a plain `node selfcheck.mjs` fails to import. Always run it through the local stub
-loader in `.tmp/` (a verification aid only — never shipped).
+The offline checks import `tests/offline-loader.mjs` before the host. It stubs the
+host-provided `@deepseek-ai/dsh-tools` and must not ship in the bundle.
 
 ## Host dependencies (linked installs)
 
 - Any `@deepseek-ai/*` package the host half imports **must** be declared in `package.json`
-  `peerDependencies`, with a range matching the host's major line (currently `0.2.1-rc.5`).
+  `peerDependencies`, with a range matching the host's major line (currently `0.3.0-rc.1`).
   For `link:` installs DSH only applies peer interception when the importer's own manifest
   lists the name; otherwise the import dies with `ERR_MODULE_NOT_FOUND` and the whole plugin
   (both halves) fails to activate. This is why `@deepseek-ai/dsh-tools` is a peer here.
@@ -47,8 +47,22 @@ loader in `.tmp/` (a verification aid only — never shipped).
 
 ## UI
 
-- The **right-hand drawer is the default surface**; the native `main` + `sidebar.panellist`
-  panel is opt-in via `window.__DSH_LOGCAT_NATIVE_PANEL__ = true`.
+- The **right-hand drawer is the default surface**: a row injected into the sidebar's panel list
+  (after the last panel row — 网关管理 — and before its More launcher) toggles a fixed overlay
+  panel. Register no `sidebar.panellist` rows by default: the user wants the drawer, not a panel
+  in the centre column, and wants the sidebar's own navigation untouched apart from this row.
+- That row is built **from a host row** (`div.panelEntry` wrapper, `button.panelRow`, glyph and
+  title spans all copy the host's CSS-module classes) so it inherits the list's height, indent,
+  hover and wide/rail switch. Never invent its own look — an alien row above the list is what the
+  user rejected. The standalone `[data-dsh-logcat-entry]` row is only a fallback for shells with
+  no panel list (the old `newSessionRow`/`logoRow` anchor).
+- Host rows are React-managed: keep the injected row in sync on mutations (rebuild when the
+  copied classes change, re-attach when React drops it). Never copy `panelEntryActive` — it is
+  read from a non-`aria-current` row on purpose.
+- The native `main` + `sidebar.panellist` seats are **opt-in** via
+  `window.__DSH_LOGCAT_NATIVE_PANEL__ = true` (a persistent panel in the centre column; the
+  drawer-only chrome is hidden there by the `[data-embedded]` rules).
 - Design language: host tokens first (`--dsw-*`), one accent colour, bundled SVG icons
   (no emoji), monospace + tabular-nums log rows, dense but calm chrome.
-- Keep the drawer overlay-based: it must not push the conversation layout.
+- Default to overlay. Only reserve space when the user explicitly chooses push mode;
+  leave the host's per-session grid tracks intact and release space on close or unload.

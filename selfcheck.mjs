@@ -1,63 +1,65 @@
-/**
- * dsh-logcat self-check: imports the host half, mounts it on a stub cordis
- * context, waits for the adb probe, and reports the engine status.
- *
- * Run: node selfcheck.mjs
- */
-import { apply, name, inject } from './lib/index.js'
+// Run with `node selfcheck.mjs`. No adb, registry, user logs or listening sockets.
+import assert from 'node:assert/strict'
+import { mock } from 'node:test'
+import { guardHostIO } from './tests/offline-loader.mjs'
 
-const routes = []
-const upgrades = []
-const tools = []
-const sections = []
+guardHostIO()
+mock.method(globalThis, 'fetch', async () => ({ ok: false }))
+const { AdbEngine, apply, name } = await import('./lib/index.js')
+mock.method(AdbEngine.prototype, 'init', async () => false)
+const disposeEngine = mock.method(AdbEngine.prototype, 'dispose')
+
+const routes = new Map()
+const upgrades = new Map()
+const tools = new Map()
+const sections = new Map()
+const effects = []
+
+function register(registry, key, value) {
+  assert.ok(key && !registry.has(key), `Missing or duplicate registration: ${key}`)
+  registry.set(key, value)
+  return () => registry.delete(key)
+}
 
 const ctx = {
+  provide(key, value) { this[key] = value },
+  effect(setup) {
+    const dispose = setup()
+    effects.push(dispose)
+    return dispose
+  },
   webServer: {
-    register: (route) => { routes.push(route); return () => { const i = routes.indexOf(route); if (i >= 0) routes.splice(i, 1) } },
-    registerUpgrade: (upgrade) => { upgrades.push(upgrade); return () => { const i = upgrades.indexOf(upgrade); if (i >= 0) upgrades.splice(i, 1) } },
+    register: (route) => register(routes, route.path, route),
+    registerUpgrade: (upgrade) => register(upgrades, upgrade.path, upgrade),
   },
-  tools: {
-    register: (tool) => { tools.push(tool); return () => { const i = tools.indexOf(tool); if (i >= 0) tools.splice(i, 1) } },
-  },
-  systemPrompt: {
-    section: (section) => { sections.push(section); return () => { const i = sections.indexOf(section); if (i >= 0) sections.splice(i, 1) } },
-  },
-  effect: (fn) => { const dispose = fn(); return dispose ?? (() => {}) },
+  tools: { register: (tool) => register(tools, tool.name, tool) },
+  systemPrompt: { section: (s) => ctx.effect(() => register(sections, s.name, s)) },
 }
 
-console.log(`plugin name: ${name}, inject: ${JSON.stringify(inject)}`)
-apply(ctx, {})
-await new Promise((resolve) => setTimeout(resolve, 2500))
+try {
+  assert.equal(name, 'logcat')
+  apply(ctx, {})
+  assert.equal(tools.size, 30)
+  for (const tool of tools.values()) assert.equal(typeof tool.execute, 'function', tool.name)
+  assert.ok(sections.has('plugin:dsh-logcat'))
+  for (const path of ['status', 'app-running', 'app-identity', 'performance', 'file-get', 'file-upload', 'file-preview']) {
+    const route = routes.get('/api/dsh-logcat/' + path)
+    assert.equal(route?.kind, 'exact', path)
+    assert.equal(typeof route.handler, 'function', path)
+  }
+  assert.equal(typeof upgrades.get('/api/dsh-logcat/stream')?.handler, 'function')
 
-const status = ctx.logcat.status()
-console.log('status:', JSON.stringify(status, null, 2))
-console.log(`routes registered: ${routes.length} (${routes.map((r) => r.path).join(', ')})`)
-console.log(`upgrade routes: ${upgrades.length} (${upgrades.map((u) => u.path).join(', ')})`)
-console.log(`tools registered: ${tools.length} (${tools.map((t) => t.name).join(', ')})`)
-console.log(`system-prompt sections: ${sections.length}`)
-
-// Exercise a few tools (no device attached -> graceful empty results).
-const EXERCISE = ['logcat_recent', 'logcat_history', 'logcat_events', 'crash_sessions', 'app_info', 'activity_current', 'input_keyevent', 'app_launch', 'app_stop', 'screen_capture']
-for (const toolName of EXERCISE) {
-  const tool = tools.find((t) => t.name === toolName)
-  if (tool === undefined) { console.log(`MISSING TOOL: ${toolName}`); continue }
-  const result = await tool.execute({ lines: 5, package: 'com.android.settings', key: 'home' })
-  console.log(`${toolName} execute:`, JSON.stringify(result).slice(0, 200))
+  const status = ctx.logcat.status()
+  assert.equal(status.ready, false)
+  assert.deepEqual(status.devices, [])
+  assert.deepEqual(await tools.get('logcat_devices').execute({}), { devices: [] })
+  assert.deepEqual(await tools.get('logcat_recent').execute({}), { entries: [] })
+  console.log(`tools registered: ${tools.size}, HTTP: ${routes.size}, WS: ${upgrades.size}`)
+} finally {
+  for (const dispose of effects.reverse()) dispose()
 }
 
-// Critical tool count check.
-const EXPECTED = 30
-if (tools.length !== EXPECTED) {
-  console.log(`FAIL: expected ${EXPECTED} tools, got ${tools.length}`)
-  process.exitCode = 1
-}
-
-if (status.ready) {
-  console.log('SELFCHECK OK — adb found, engine polling')
-} else {
-  console.log('SELFCHECK PARTIAL — adb not found (plugin still mounts; panel will show "未找到 adb")')
-}
-
-// Tear down the engine so a live logcat stream does not keep the process alive.
-ctx.logcat.engine.dispose()
-console.log('engine disposed — exiting')
+assert.equal(disposeEngine.mock.callCount(), 1)
+for (const registry of [tools, routes, upgrades, sections]) assert.equal(registry.size, 0)
+assert.ok(!process.exitCode, 'Offline I/O guard triggered')
+console.log('SELFCHECK OK — offline, no devices, registrations released')
